@@ -4,6 +4,7 @@ import Quickshell.Io
 import Quickshell.Services.UPower
 import Quickshell.Wayland
 import "Model.js" as Model
+import "Probe.js" as Probe
 
 // Policy engine for gdeyoung.powercore. Loaded by the shell at startup as a
 // headless service. It owns every side effect (processes, D-Bus, inhibitors)
@@ -197,6 +198,53 @@ Item {
 
   // --------------------------------------------------------------- processes
 
+  // ---- Probe lifecycle (v0.5.1) ------------------------------------------------
+  // Every one-shot process runs under a hard deadline (Probe.js). Last exit
+  // code per probe: 0 = clean, 124/137 = the run hit its deadline. A killed
+  // run keeps the previous sample (its partial output fails the parsers) and
+  // `running` clears on process death, so the guard that skipped a running
+  // probe re-arms by itself. The lid inhibitor is the one process meant to
+  // stay running; it gets no deadline.
+  property int profilesProbeExit: -1
+  property int actionProbeExit: -1
+  property int osdProbeExit: -1
+  property int lockPollProbeExit: -1
+  property int sleepProbeExit: -1
+  property int lidProbeExit: -1
+  property int lidStateProbeExit: -1
+  property int kbdProbeExit: -1
+  property int kbdWriteProbeExit: -1
+  property int kbdReadProbeExit: -1
+  property int drawProbeExit: -1
+  property int chargeProbeExit: -1
+  property int chargeSetProbeExit: -1
+  property int stayAwakeProbeExit: -1
+  property int probeFailures: 0      // non-zero exits since load
+  property int probeDeadlines: 0     // of those, runs killed at their deadline
+
+  function noteProbeExit(which, code) {
+    if (which === "profiles") root.profilesProbeExit = code
+    else if (which === "action") root.actionProbeExit = code
+    else if (which === "osd") root.osdProbeExit = code
+    else if (which === "lockPoll") root.lockPollProbeExit = code
+    else if (which === "sleep") root.sleepProbeExit = code
+    else if (which === "lidProbe") root.lidProbeExit = code
+    else if (which === "lidState") root.lidStateProbeExit = code
+    else if (which === "kbdProbe") root.kbdProbeExit = code
+    else if (which === "kbdWrite") root.kbdWriteProbeExit = code
+    else if (which === "kbdRead") root.kbdReadProbeExit = code
+    else if (which === "draw") root.drawProbeExit = code
+    else if (which === "charge") root.chargeProbeExit = code
+    else if (which === "chargeSet") root.chargeSetProbeExit = code
+    else root.stayAwakeProbeExit = code
+    if (code !== 0)
+      root.probeFailures++
+    if (code === 124 || code === 137) {
+      root.probeDeadlines++
+      log("probe-deadline", which + " hit its " + Probe.DEADLINE_MS[which] / 1000 + " s limit")
+    }
+  }
+
   // One action process at a time; later commands wait their turn so two
   // writers never race on the same state file.
   function enqueue(label, command) {
@@ -215,13 +263,16 @@ Item {
     var item = queue[0];
     queue = queue.slice(1);
     log("process-start", item.label);
-    actionProc.command = item.command;
+    // Under a deadline: a hung omarchy-powerprofiles-set must not stall the
+    // queue (and every later action behind it) for good.
+    actionProc.command = Probe.wrap(Probe.DEADLINE_MS.action, item.command);
     actionProc.running = true;
   }
 
   Process {
     id: actionProc
     onExited: function (exitCode) {
+      root.noteProbeExit("action", exitCode);
       if (exitCode !== 0)
         root.log("process-failed", "exit " + exitCode);
       root.runNext();
@@ -233,15 +284,19 @@ Item {
 
   // System-consistent feedback through the stock Omarchy OSD (verified:
   // /usr/share/omarchy/bin/omarchy-osd, args -i icon -m message -d ms).
-  // Fire-and-forget: an OSD failure must never break the action behind it.
+  // Fire-and-forget: an OSD failure must never break the action behind it,
+  // and a hung one must never switch later toasts off for good.
   function toast(message, icon) {
     if (osdProc.running)
       return;
-    osdProc.command = ["omarchy-osd", "-i", icon || "󰚥", "-m", message, "-d", "1500"];
+    osdProc.command = Probe.wrap(Probe.DEADLINE_MS.osd, ["omarchy-osd", "-i", icon || "󰚥", "-m", message, "-d", "1500"]);
     osdProc.running = true;
   }
 
-  Process { id: osdProc }
+  Process {
+    id: osdProc
+    onExited: function (code) { root.noteProbeExit("osd", code) }
+  }
 
   // ---------------------------------------------------------------- profiles
 
@@ -252,7 +307,7 @@ Item {
 
   Process {
     id: profilesProc
-    command: ["omarchy-powerprofiles-list", "--active-state"]
+    command: Probe.wrap(Probe.DEADLINE_MS.profiles, ["omarchy-powerprofiles-list", "--active-state"])
     stdout: StdioCollector {
       waitForEnd: true
       onStreamFinished: {
@@ -264,6 +319,7 @@ Item {
         root.activeProfile = parsed.active;
       }
     }
+    onExited: function (code) { root.noteProbeExit("profiles", code) }
   }
 
   function setProfile(src, profile) {
@@ -325,11 +381,18 @@ Item {
 
   Process {
     id: lockPollProc
-    command: ["bash", "-c", "omarchy-shell lock isLocked 2>/dev/null || printf false"]
+    command: Probe.wrap(Probe.DEADLINE_MS.lockPoll, ["bash", "-c", "omarchy-shell lock isLocked 2>/dev/null || printf false"])
     stdout: StdioCollector {
       waitForEnd: true
-      onStreamFinished: root.locked = String(text).trim() === "true"
+      onStreamFinished: {
+        // Only a whole "true"/"false" moves the flag: a run cut off at its
+        // deadline prints nothing, and that must not read as "unlocked".
+        var answer = String(text).trim();
+        if (answer === "true" || answer === "false")
+          root.locked = answer === "true";
+      }
     }
+    onExited: function (code) { root.noteProbeExit("lockPoll", code) }
   }
 
   // Armed only while the session is locked: the delay counts from the lock
@@ -358,9 +421,9 @@ Item {
     if (sleepProc.running)
       return;
     log("suspend", reason);
-    sleepProc.command = ["systemd-run", "--user", "--collect", "--quiet",
+    sleepProc.command = Probe.wrap(Probe.DEADLINE_MS.sleep, ["systemd-run", "--user", "--collect", "--quiet",
       "--on-active=1s", "--timer-property=AccuracySec=100ms",
-      "systemctl", "suspend", "--no-wall"];
+      "systemctl", "suspend", "--no-wall"]);
     sleepProc.running = true;
     toast("Suspending…", "󰊚");
   }
@@ -368,6 +431,7 @@ Item {
   Process {
     id: sleepProc
     onExited: function (exitCode) {
+      root.noteProbeExit("sleep", exitCode);
       if (exitCode !== 0)
         root.log("suspend-failed", "exit " + exitCode);
     }
@@ -390,7 +454,7 @@ Item {
   // One probe at startup: a machine gains or loses a lid only with a reboot.
   Process {
     id: lidProbeProc
-    command: ["bash", "-c", "ls /proc/acpi/button/lid 2>/dev/null"]
+    command: Probe.wrap(Probe.DEADLINE_MS.lidProbe, ["bash", "-c", "ls /proc/acpi/button/lid 2>/dev/null"])
     stdout: StdioCollector {
       waitForEnd: true
       onStreamFinished: {
@@ -399,12 +463,15 @@ Item {
         root.log("lid-probe", root.lidPresent ? "lid switch found" : "no lid switch");
       }
     }
+    onExited: function (code) { root.noteProbeExit("lidProbe", code) }
   }
   // Held by a child process, so it dies with the shell and can never strand
   // the laptop awake in a bag.
   readonly property bool lidInhibitWanted: settled && lidBehavior.inhibit
   readonly property bool lidInhibited: lidInhibitProc.running
 
+  // long-lived: the logind inhibitor must stay up for as long as clamshell mode
+  // wants it (sleep infinity); a deadline would release the lid lock.
   Process {
     id: lidInhibitProc
     command: ["systemd-inhibit", "--what=handle-lid-switch", "--who=gdeyoung.powercore", "--why=Clamshell: keep running with the lid closed", "--mode=block", "sleep", "infinity"]
@@ -443,7 +510,7 @@ Item {
 
   Process {
     id: lidStateProc
-    command: [root.pluginDir + "/lidsleep.sh", "json"]
+    command: Probe.wrap(Probe.DEADLINE_MS.lidState, [root.pluginDir + "/lidsleep.sh", "json"])
     stdout: StdioCollector {
       waitForEnd: true
       onStreamFinished: {
@@ -456,6 +523,7 @@ Item {
         }
       }
     }
+    onExited: function (code) { root.noteProbeExit("lidState", code) }
   }
 
   function refreshLidState() {
@@ -478,6 +546,8 @@ Item {
   // The elevation terminal. The launcher execs uwsm-app, so this process
   // exits when the terminal OPENS, not when the password is typed — the
   // panel re-probes on its open-poll cadence and pending clears itself.
+  // unwrapped: the launcher execs into the terminal process; a deadline that
+  // fired while the sudo prompt was open would kill the user's terminal.
   Process {
     id: lidApplyProc
     command: ["omarchy-launch-floating-terminal-with-presentation"].concat(
@@ -497,6 +567,9 @@ Item {
   }
 
   // CanHibernate is "yes" for the active session: no elevation needed.
+  // unwrapped: systemctl hibernate spans the hibernate itself — a deadline
+  // clocking across the suspend would misreport on resume, and a wedged
+  // logind already fails the call on systemctl's own 25 s D-Bus timeout.
   Process {
     id: lidHibernateProc
     command: ["systemctl", "hibernate"]
@@ -516,11 +589,11 @@ Item {
   // LED without root (logind SetBrightness fallback), so writes go through it.
   Process {
     id: kbdProbeProc
-    command: ["sh", "-c",
+    command: Probe.wrap(Probe.DEADLINE_MS.kbdProbe, ["sh", "-c",
       "led=$(for d in /sys/class/leds/*kbd_backlight*; do [ -r \"$d/brightness\" ] && { printf '%s' \"$d\"; break; }; done); " +
       "if [ -n \"$led\" ]; then " +
       "printf '%s\\n%s\\n%s\\n' \"$(basename \"$led\")\" \"$(cat \"$led/max_brightness\" 2>/dev/null || echo 0)\" \"$(cat \"$led/brightness\" 2>/dev/null || echo 0)\"; " +
-      "fi"]
+      "fi"])
     stdout: StdioCollector {
       waitForEnd: true
       onStreamFinished: {
@@ -538,6 +611,7 @@ Item {
         }
       }
     }
+    onExited: function (code) { root.noteProbeExit("kbdProbe", code) }
   }
 
   // Single-writer LED discipline: percent is written only through setKbd.
@@ -555,7 +629,7 @@ Item {
       _pendingKbdRaw = raw;
       return;
     }
-    kbdWriteProc.command = ["brightnessctl", "-d", kbdLedName, "-q", "set", raw];
+    kbdWriteProc.command = Probe.wrap(Probe.DEADLINE_MS.kbdWrite, ["brightnessctl", "-d", kbdLedName, "-q", "set", raw]);
     kbdWriteProc.running = true;
   }
 
@@ -565,13 +639,14 @@ Item {
     id: kbdWriteProc
     stdout: StdioCollector { waitForEnd: true }
     stderr: StdioCollector { waitForEnd: true }
+    onExited: function (code) { root.noteProbeExit("kbdWrite", code) }
     onRunningChanged: {
       if (running)
         return;
       if (root._pendingKbdRaw !== "") {
         var queued = root._pendingKbdRaw;
         root._pendingKbdRaw = "";
-        kbdWriteProc.command = ["brightnessctl", "-d", root.kbdLedName, "-q", "set", queued];
+        kbdWriteProc.command = Probe.wrap(Probe.DEADLINE_MS.kbdWrite, ["brightnessctl", "-d", root.kbdLedName, "-q", "set", queued]);
         kbdWriteProc.running = true;
       }
     }
@@ -606,7 +681,7 @@ Item {
 
   Process {
     id: kbdReadProc
-    command: ["brightnessctl", "-d", root.kbdLedName, "-m", "info"]
+    command: Probe.wrap(Probe.DEADLINE_MS.kbdRead, ["brightnessctl", "-d", root.kbdLedName, "-m", "info"])
     stdout: StdioCollector {
       waitForEnd: true
       onStreamFinished: {
@@ -630,6 +705,7 @@ Item {
           root.setKbd(root.appliedKbdPercent, true);
       }
     }
+    onExited: function (code) { root.noteProbeExit("kbdRead", code) }
   }
 
   // Slow drift poll: catches resume-from-sleep zeroing and Fn-key changes
@@ -669,7 +745,7 @@ Item {
 
   Process {
     id: drawProc
-    command: [root.pluginDir + "/powerdraw.sh"]
+    command: Probe.wrap(Probe.DEADLINE_MS.draw, [root.pluginDir + "/powerdraw.sh"])
     stdout: StdioCollector {
       waitForEnd: true
       onStreamFinished: {
@@ -680,6 +756,7 @@ Item {
           root.drawSample = null;
       }
     }
+    onExited: function (code) { root.noteProbeExit("draw", code) }
   }
 
   Timer {
@@ -719,6 +796,12 @@ Item {
   readonly property string chargeProbeScript: ['dev=$(upower -e 2>/dev/null | grep -m1 BAT) || exit 0', '[ -n "$dev" ] || exit 0', 'get() { busctl get-property org.freedesktop.UPower "$dev" org.freedesktop.UPower.Device "$1" 2>/dev/null | cut -d" " -f2; }', 'printf "supported\\t%s\\n" "$(get ChargeThresholdSupported)"', 'printf "settings\\t%s\\n" "$(get ChargeThresholdSettingsSupported)"', 'printf "enabled\\t%s\\n" "$(get ChargeThresholdEnabled)"', 'printf "start\\t%s\\n" "$(get ChargeStartThreshold)"', 'printf "end\\t%s\\n" "$(get ChargeEndThreshold)"'].join("\n")
 
   function refreshCharge() {
+    // On a plugin reload onBatteryPresentChanged fires while the service is
+    // still being built — before `hardware` (declared further down) has been
+    // evaluated — and this read threw on every reload. settle() calls this
+    // again once everything exists, so nothing is lost by waiting.
+    if (typeof root.hardware !== "object")
+      return;
     if (!hardware.chargeControl) {
       chargeState = Model.parseChargeState("");
       return;
@@ -729,15 +812,25 @@ Item {
 
   Process {
     id: chargeProc
-    command: ["bash", "-c", root.chargeProbeScript]
+    command: Probe.wrap(Probe.DEADLINE_MS.charge, ["bash", "-c", root.chargeProbeScript])
     stdout: StdioCollector {
       waitForEnd: true
       onStreamFinished: {
+        // A run cut off at its deadline leaves fewer than the five
+        // "<key>\t<value>" lines; keep the last known state rather than read
+        // the gap as "no thresholds". (With no battery the probe is not run;
+        // refreshCharge() resets the state itself.)
+        var lines = String(text).split("\n").filter(function (l) {
+          return l.indexOf("\t") !== -1;
+        });
+        if (lines.length < 5)
+          return;
         var next = Model.parseChargeState(text);
         if (JSON.stringify(next) !== JSON.stringify(root.chargeState))
           root.chargeState = next;
       }
     }
+    onExited: function (code) { root.noteProbeExit("charge", code) }
   }
 
   function setChargeLimit(enabled) {
@@ -747,13 +840,16 @@ Item {
     chargeBusy = true;
     log("charge-limit", value ? "enable" : "disable");
     toast(value ? "Battery protection on" : "Battery protection off", "󰁹");
-    chargeSetProc.command = ["bash", "-c", 'dev=$(upower -e 2>/dev/null | grep -m1 BAT) && busctl call org.freedesktop.UPower "$dev" org.freedesktop.UPower.Device EnableChargeThreshold b "$1"', "_", value ? "true" : "false"];
+    chargeSetProc.command = Probe.wrap(Probe.DEADLINE_MS.chargeSet, ["bash", "-c", 'dev=$(upower -e 2>/dev/null | grep -m1 BAT) && busctl call org.freedesktop.UPower "$dev" org.freedesktop.UPower.Device EnableChargeThreshold b "$1"', "_", value ? "true" : "false"]);
     chargeSetProc.running = true;
   }
 
   Process {
     id: chargeSetProc
     onExited: function (exitCode) {
+      root.noteProbeExit("chargeSet", exitCode);
+      // Clears here, on every exit path, so a killed run can never leave the
+      // toggle busy for good.
       root.chargeBusy = false;
       if (exitCode !== 0)
         root.log("charge-limit-failed", "exit " + exitCode);
@@ -796,14 +892,23 @@ Item {
 
   Process {
     id: stayAwakeProbe
-    command: ["bash", "-c",
+    command: Probe.wrap(Probe.DEADLINE_MS.stayAwake, ["bash", "-c",
       'mkdir -p "$1" 2>/dev/null; [[ -f "$1/stay-awake" ]] && echo yes || echo no',
-      "_", root.indicatorsDir]
+      "_", root.indicatorsDir])
     stdout: StdioCollector {
       waitForEnd: true
-      onStreamFinished: root.userStayAwake = String(text).trim() === "yes"
+      onStreamFinished: {
+        // Only a whole "yes"/"no" moves the flag: a run cut off at its
+        // deadline prints nothing, and that must not read as "no".
+        var answer = String(text).trim();
+        if (answer === "yes" || answer === "no")
+          root.userStayAwake = answer === "yes";
+      }
     }
-    onExited: stayAwakeDirWatch.reload()
+    onExited: function (code) {
+      root.noteProbeExit("stayAwake", code);
+      stayAwakeDirWatch.reload();
+    }
   }
 
   FileView {
@@ -971,7 +1076,30 @@ Item {
       sleepArmed: root.sleepArmed,
       queue: root.queue.length,
       lastEvent: root.lastEvent,
-      lastEventAt: root.lastEventAt
+      lastEventAt: root.lastEventAt,
+      // Probe lifecycle: last exit code per one-shot process (-1 = not run
+      // yet; 124/137 = killed at its deadline), failures and deadline hits
+      // since load, and the deadlines themselves. Panel.qml merges its own
+      // probes into probe.panel.
+      probe: {
+        profilesExit: root.profilesProbeExit,
+        actionExit: root.actionProbeExit,
+        osdExit: root.osdProbeExit,
+        lockPollExit: root.lockPollProbeExit,
+        sleepExit: root.sleepProbeExit,
+        lidProbeExit: root.lidProbeExit,
+        lidStateExit: root.lidStateProbeExit,
+        kbdProbeExit: root.kbdProbeExit,
+        kbdWriteExit: root.kbdWriteProbeExit,
+        kbdReadExit: root.kbdReadProbeExit,
+        drawExit: root.drawProbeExit,
+        chargeExit: root.chargeProbeExit,
+        chargeSetExit: root.chargeSetProbeExit,
+        stayAwakeExit: root.stayAwakeProbeExit,
+        failures: root.probeFailures,
+        deadlines: root.probeDeadlines,
+        deadlineMs: Probe.DEADLINE_MS
+      }
     });
   }
 

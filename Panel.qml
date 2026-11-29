@@ -5,6 +5,7 @@ import Quickshell.Services.UPower
 import qs.Commons
 import qs.Ui
 import "Model.js" as Model
+import "Probe.js" as Probe
 
 // The gdeyoung.powercore popup. Reads state from the service, calls its
 // functions, and never computes policy or touches the system itself.
@@ -58,12 +59,38 @@ Panel {
   // section both hang off hardware.clamshell).
   property bool lidSwitchPresent: false
   readonly property var hardware: service ? service.hardware : Model.hardware(batteryPresent, lidSwitchPresent, false)
+
+  // ---- Probe lifecycle (v0.5.1): the panel's own one-shot runs, under the
+  // same deadlines as the service's (Probe.js). Last exit code per probe: 0 =
+  // clean, 124/137 = killed at the deadline. Merged into status().probe.panel.
+  property int lidSwitchExit: -1
+  property int batteryExit: -1
+  property int lidExit: -1
+  property int probeFailures: 0
+  property int probeDeadlines: 0
+  readonly property int lidDeadlineMs: Probe.DEADLINE_MS.lidState
+
+  function noteProbeExit(which, code) {
+    if (which === "lidSwitch")
+      root.lidSwitchExit = code;
+    else if (which === "battery")
+      root.batteryExit = code;
+    else
+      root.lidExit = code;
+    if (code !== 0)
+      root.probeFailures++;
+    if (code === 124 || code === 137)
+      root.probeDeadlines++;
+  }
+
   Process {
-    command: ["bash", "-c", "ls /proc/acpi/button/lid 2>/dev/null"]
+    id: lidSwitchProbe
+    command: Probe.wrap(Probe.DEADLINE_MS.lidProbe, ["bash", "-c", "ls /proc/acpi/button/lid 2>/dev/null"])
     stdout: StdioCollector {
       waitForEnd: true
       onStreamFinished: root.lidSwitchPresent = Model.parseLidProbe(text)
     }
+    onExited: function (code) { root.noteProbeExit("lidSwitch", code) }
     running: true
   }
   readonly property var sources: hardware.sources
@@ -92,11 +119,12 @@ Panel {
 
   Process {
     id: batteryProc
-    command: ["omarchy-battery-status", "--shell"]
+    command: Probe.wrap(Probe.DEADLINE_MS.battery, ["omarchy-battery-status", "--shell"])
     stdout: StdioCollector {
       waitForEnd: true
       onStreamFinished: root.updateBatteryInfo(text)
     }
+    onExited: function (code) { root.noteProbeExit("battery", code) }
   }
 
   function refreshBattery() {
@@ -207,7 +235,7 @@ Panel {
   // the last known state rather than blanking the section.
   Process {
     id: lidProc
-    command: [root.lidScriptPath, "json"]
+    command: Probe.wrap(Probe.DEADLINE_MS.lidState, [root.lidScriptPath, "json"])
     stdout: StdioCollector {
       waitForEnd: true
       onStreamFinished: {
@@ -216,6 +244,7 @@ Panel {
           root.lidState = next;
       }
     }
+    onExited: function (code) { root.noteProbeExit("lid", code) }
   }
 
   function refreshLidState() {
@@ -226,6 +255,8 @@ Panel {
   // The elevation terminal. The launcher execs uwsm-app, so this process
   // exits when the terminal OPENS, not when the password is typed — the
   // pending poll re-probes and the strip clears itself once applied.
+  // unwrapped: the launcher execs into the terminal process; a deadline that
+  // fired while the sudo prompt was open would kill the user's terminal.
   Process {
     id: lidApplyProc
     command: ["omarchy-launch-floating-terminal-with-presentation"].concat(
@@ -233,6 +264,8 @@ Panel {
   }
 
   // CanHibernate is "yes" for the active session: no elevation needed.
+  // unwrapped: systemctl hibernate spans the hibernate itself — a deadline
+  // clocking across the suspend would misreport on resume.
   Process {
     id: lidHibernateProc
     command: ["systemctl", "hibernate"]
@@ -401,6 +434,21 @@ Panel {
     status.cursor = {
       row: root.cursorRow,
       index: root.cursorIndex
+    };
+    // The panel's own probe exits ride along with the service's probe block
+    // (which is absent under a service-less facade, hence the fallback).
+    status.probe = status.probe || {};
+    status.probe.panel = {
+      lidSwitchExit: root.lidSwitchExit,
+      batteryExit: root.batteryExit,
+      lidExit: root.lidExit,
+      failures: root.probeFailures,
+      deadlines: root.probeDeadlines,
+      deadlineMs: {
+        lidSwitch: Probe.DEADLINE_MS.lidProbe,
+        battery: Probe.DEADLINE_MS.battery,
+        lid: Probe.DEADLINE_MS.lidState
+      }
     };
     return JSON.stringify(status);
   }
@@ -573,11 +621,12 @@ Panel {
 
   // While a lid change is pending (password not entered yet), re-read the
   // applied state so the pending strip clears itself the moment the
-  // drop-ins land.
+  // drop-ins land. Also while no state has ever been read: a probe run that
+  // died (deadline or otherwise) leaves none, and the poll is what retries.
   Timer {
     id: lidPollTimer
     interval: 5000
-    running: root.opened && root.lidPending
+    running: root.opened && (root.lidPending || !root.lidState)
     repeat: true
     onTriggered: root.refreshLidState()
   }
@@ -879,10 +928,23 @@ Panel {
             }
           }
 
+          // "Checking…" is only true before a run has finished.
+          // probe-died state (v0.5.1): once a run died (deadline or
+          // otherwise) the line says so instead; the open-poll keeps retrying
+          // while the panel is open.
           Text {
             visible: !root.lidState
             textFormat: Text.PlainText
-            text: "Checking the lid configuration…"
+            text: {
+              var code = root.lidExit;
+              if (code === -1)
+                return "Checking the lid configuration…";
+              return code === 124 || code === 137
+                ? "Lid configuration unavailable — the probe hit its " + (root.lidDeadlineMs / 1000) + " s limit; retrying…"
+                : "Lid configuration unavailable — the probe exited " + code + "; retrying…";
+            }
+            width: parent.width
+            wrapMode: Text.Wrap
             color: root.foreground
             opacity: 0.6
             font.family: root.fontFamily

@@ -71,10 +71,26 @@ Credits and sources, all MIT:
 ## Install
 
 ```
-omarchy plugin add https://github.com/gdeyoung/omarchy-powercore.git --enable
-omarchy bar put gdeyoung.powercore --section right
-omarchy bar remove omarchy.power   # optional: drop the stock widget
+omarchy plugin add https://github.com/gdeyoung/omarchy-powercore.git --enable --yes
+omarchy plugin disable omarchy.power   # retire the stock widget — see below
 ```
+
+That is the standard Omarchy path and the only one: `omarchy plugin add`
+clones the repo, runs `omarchy plugin validate` on the checkout before
+anything moves, puts it under `~/.config/omarchy/plugins/gdeyoung.powercore/`,
+then enables it and places the widget in the bar's right section (the
+manifest's `defaultSection`; `--yes` skips the placement prompt —
+`omarchy bar put gdeyoung.powercore --section left` moves it afterwards).
+Earlier versions shipped an `install.sh` that copied files straight into
+the live plugin directory with no pre-flight; it is gone.
+
+**Retiring the stock widget is a separate step.** PowerCore replaces
+`omarchy.power`, but `omarchy plugin add` does not touch it:
+`omarchy-plugin-add` and `omarchy-plugin-enable` only add, enable and place
+*this* plugin (`PluginRegistry.setEnabled` never disables another widget),
+and `omarchy bar` has no `remove` subcommand. Without the second line both
+widgets sit in the bar. It is reversible: `omarchy plugin enable
+omarchy.power` puts the stock widget back.
 
 Root-free by default: everything above runs inside the shell process with
 user privileges — profiles via `omarchy-powerprofiles-set`, charge limit
@@ -203,6 +219,35 @@ UPower's own service survives reboots, which is why PowerCore routes through
 it rather than sysfs); and no rootless numeric-threshold path exists anywhere
 in the ecosystem yet ([#10431](https://github.com/omacom/omarchy/discussions/10431)
 is the open design).
+
+## Changelog
+
+### v0.5.1
+
+- Bar icon was a speck — `OpticalGlyph` now scales the whole
+  `BarIconButton.text` to one icon slot.
+- Reload fix: on every plugin reload `Service.qml` threw
+  "Value is undefined and could not be converted to an object" in
+  `refreshCharge()`, because `onBatteryPresentChanged` fires during
+  construction before the `hardware` property exists. `refreshCharge()`
+  now returns until it does (`settle()` calls it again); every other
+  `on*Changed` handler was audited for the same shape.
+- Every one-shot process now runs under a hard deadline
+  (`Probe.js`, `timeout -k 1`; marketplace review #16029): a stalled helper
+  is TERM'd then KILL'd with its descendants, exits 124/137, the previous
+  sample stays, and the probe retries on its next tick. Exit codes and
+  deadline hits are in `omarchy-shell gdeyoung.powercore status` under
+  `probe`. Deadlines: 2 s for every probe, 3 s for `powerprofiles-list`
+  and keyboard-backlight writes, 5–8 s for fire-and-forget actions. The
+  logind lid inhibitor, the elevation terminal and `systemctl hibernate`
+  stay unwrapped on purpose.
+- The panel's lid section no longer shows "Checking the lid
+  configuration…" forever after a probe run died; it says the probe hit its
+  limit (or its exit code) and retries on the open-poll.
+- `install.sh` removed. Install is
+  `omarchy plugin add https://github.com/gdeyoung/omarchy-powercore.git --enable --yes`
+  plus `omarchy plugin disable omarchy.power` (the add command does not
+  retire the stock widget by itself).
 
 ## Development
 
