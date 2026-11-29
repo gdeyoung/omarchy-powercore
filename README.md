@@ -220,6 +220,35 @@ it rather than sysfs); and no rootless numeric-threshold path exists anywhere
 in the ecosystem yet ([#10431](https://github.com/omacom/omarchy/discussions/10431)
 is the open design).
 
+## Changelog
+
+### v0.5.1
+
+- Bar icon was a speck — `OpticalGlyph` now scales the whole
+  `BarIconButton.text` to one icon slot.
+- Reload fix: on every plugin reload `Service.qml` threw
+  "Value is undefined and could not be converted to an object" in
+  `refreshCharge()`, because `onBatteryPresentChanged` fires during
+  construction before the `hardware` property exists. `refreshCharge()`
+  now returns until it does (`settle()` calls it again); every other
+  `on*Changed` handler was audited for the same shape.
+- Every one-shot process now runs under a hard deadline
+  (`Probe.js`, `timeout -k 1`; marketplace review #16029): a stalled helper
+  is TERM'd then KILL'd with its descendants, exits 124/137, the previous
+  sample stays, and the probe retries on its next tick. Exit codes and
+  deadline hits are in `omarchy-shell gdeyoung.powercore status` under
+  `probe`. Deadlines: 2 s for every probe, 3 s for `powerprofiles-list`
+  and keyboard-backlight writes, 5–8 s for fire-and-forget actions. The
+  logind lid inhibitor, the elevation terminal and `systemctl hibernate`
+  stay unwrapped on purpose.
+- The panel's lid section no longer shows "Checking the lid
+  configuration…" forever after a probe run died; it says the probe hit its
+  limit (or its exit code) and retries on the open-poll.
+- `install.sh` removed. Install is
+  `omarchy plugin add https://github.com/gdeyoung/omarchy-powercore.git --enable --yes`
+  plus `omarchy plugin disable omarchy.power` (the add command does not
+  retire the stock widget by itself).
+
 ## Development
 
 ```
