@@ -71,10 +71,26 @@ Credits and sources, all MIT:
 ## Install
 
 ```
-omarchy plugin add https://github.com/gdeyoung/omarchy-powercore.git --enable
-omarchy bar put gdeyoung.powercore --section right
-omarchy bar remove omarchy.power   # optional: drop the stock widget
+omarchy plugin add https://github.com/gdeyoung/omarchy-powercore.git --enable --yes
+omarchy plugin disable omarchy.power   # retire the stock widget — see below
 ```
+
+That is the standard Omarchy path and the only one: `omarchy plugin add`
+clones the repo, runs `omarchy plugin validate` on the checkout before
+anything moves, puts it under `~/.config/omarchy/plugins/gdeyoung.powercore/`,
+then enables it and places the widget in the bar's right section (the
+manifest's `defaultSection`; `--yes` skips the placement prompt —
+`omarchy bar put gdeyoung.powercore --section left` moves it afterwards).
+Earlier versions shipped an `install.sh` that copied files straight into
+the live plugin directory with no pre-flight; it is gone.
+
+**Retiring the stock widget is a separate step.** PowerCore replaces
+`omarchy.power`, but `omarchy plugin add` does not touch it:
+`omarchy-plugin-add` and `omarchy-plugin-enable` only add, enable and place
+*this* plugin (`PluginRegistry.setEnabled` never disables another widget),
+and `omarchy bar` has no `remove` subcommand. Without the second line both
+widgets sit in the bar. It is reversible: `omarchy plugin enable
+omarchy.power` puts the stock widget back.
 
 Root-free by default: everything above runs inside the shell process with
 user privileges — profiles via `omarchy-powerprofiles-set`, charge limit
