@@ -242,6 +242,10 @@ test("the lid section stops saying \"Checking…\" once a probe run has died, an
   assert.match(notice, /code === 124 \|\| code === 137/);
   assert.match(notice, /lidDeadlineMs \/ 1000/);
   assert.match(notice, /exited ["']/);
+  // The sentence is longer than the section is wide: without a wrap its end
+  // ("retrying…") is clipped at the panel's right edge (seen live).
+  assert.match(notice, /width: parent\.width/);
+  assert.match(notice, /wrapMode: Text\.Wrap/);
   // The notice says "retrying". That has to be true: the open-poll runs
   // while there is no applied state yet, not only while a change is pending.
   const poll = panelQml.match(/id: lidPollTimer\n\s*interval: 5000\n\s*running: ([^\n]+)/);

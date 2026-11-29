@@ -943,6 +943,8 @@ Panel {
                 ? "Lid configuration unavailable — the probe hit its " + (root.lidDeadlineMs / 1000) + " s limit; retrying…"
                 : "Lid configuration unavailable — the probe exited " + code + "; retrying…";
             }
+            width: parent.width
+            wrapMode: Text.Wrap
             color: root.foreground
             opacity: 0.6
             font.family: root.fontFamily
