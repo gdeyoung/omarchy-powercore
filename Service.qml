@@ -719,6 +719,12 @@ Item {
   readonly property string chargeProbeScript: ['dev=$(upower -e 2>/dev/null | grep -m1 BAT) || exit 0', '[ -n "$dev" ] || exit 0', 'get() { busctl get-property org.freedesktop.UPower "$dev" org.freedesktop.UPower.Device "$1" 2>/dev/null | cut -d" " -f2; }', 'printf "supported\\t%s\\n" "$(get ChargeThresholdSupported)"', 'printf "settings\\t%s\\n" "$(get ChargeThresholdSettingsSupported)"', 'printf "enabled\\t%s\\n" "$(get ChargeThresholdEnabled)"', 'printf "start\\t%s\\n" "$(get ChargeStartThreshold)"', 'printf "end\\t%s\\n" "$(get ChargeEndThreshold)"'].join("\n")
 
   function refreshCharge() {
+    // On a plugin reload onBatteryPresentChanged fires while the service is
+    // still being built — before `hardware` (declared further down) has been
+    // evaluated — and this read threw on every reload. settle() calls this
+    // again once everything exists, so nothing is lost by waiting.
+    if (typeof root.hardware !== "object")
+      return;
     if (!hardware.chargeControl) {
       chargeState = Model.parseChargeState("");
       return;
