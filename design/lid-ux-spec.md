@@ -1,5 +1,12 @@
 # Lid close behavior — UX spec (gdeyoung.powercore)
 
+> **Superseded on four points by `design/merge-4.6-ux-spec.md`** (shipped in
+> v0.6.0): the section header text; the always-on hero sentence (now
+> tooltips + a pending strip); the 2×2 InfoPair grid (now adjacent label ·
+> value pairs, the % drop lives in the tooltip); and the clamshell toggle
+> above the section (now inside it, docked only). Everything else here still
+> describes the lid-close behavior as implemented.
+
 Approved expansion: new interactive section controlling what logind does when
 the lid closes **undocked** (docked clamshell toggle above is unchanged).
 Read-out is the hero; controls sit beneath. Content width `Style.space(440)`

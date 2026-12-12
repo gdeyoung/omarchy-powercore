@@ -32,3 +32,23 @@ test("the README retires the stock widget with a command that exists", () => {
   assert.doesNotMatch(readme, /omarchy bar remove/);
   assert.match(readme, /omarchy plugin disable omarchy\.power/);
 });
+
+test("a third-party notices file ships and names the upstream project", () => {
+  // Marketplace review #16196: lidsleep.sh incorporates the Daferia helper
+  // and the tree shipped without its copyright and MIT notice.
+  const notices = readFileSync(path.join(root, "THIRD_PARTY_NOTICES.md"), "utf8");
+  assert.match(notices, /Daferia\/omarchy-lid-sleep/);
+  assert.match(notices, /bin\/lid-sleep/);
+  assert.match(notices, /64eadcd07a534534efb041f33a49f6388f9af44c/);
+  // The upstream LICENSE at that commit, verbatim.
+  assert.match(notices, /MIT License/);
+  assert.match(notices, /Copyright \(c\) 2026 Fabio Faria/);
+  assert.match(notices, /Permission is hereby granted, free of charge, to any person obtaining a copy/);
+  // The vendored file points at the same source and at this notice.
+  const lidsleep = readFileSync(path.join(root, "lidsleep.sh"), "utf8");
+  const head = lidsleep.split("\n").slice(0, 16).join("\n");
+  assert.match(head, /Daferia\/omarchy-lid-sleep/);
+  assert.match(head, /bin\/lid-sleep/);
+  assert.match(head, /64eadcd/);
+  assert.match(head, /THIRD_PARTY_NOTICES\.md/);
+});

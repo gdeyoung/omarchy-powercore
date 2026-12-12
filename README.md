@@ -2,13 +2,14 @@
 
 A battery and power bar widget for [Omarchy](https://omarchy.org/) that
 replaces the stock `omarchy.power` widget: per-source power strategy, battery
-protection, clamshell lid control, per-source keyboard backlight, and live
-power draw in watts — one icon, one panel.
+protection, clamshell lid control, per-source keyboard backlight, live
+power draw in watts, and a 24-hour battery history — one icon, one panel.
 
 ![preview](preview.png)
 
-**The panel** — hero, live draw, protection and clamshell toggles, one
-strategy section per power source:
+**The panel** — hero (state word + percentage), level bar, battery stats and
+live draw, the last 24 hours, protection, lid close behavior, and one power
+plan with `On battery` / `Plugged in` tabs:
 
 ![panel](docs/panel.png)
 
@@ -28,7 +29,10 @@ Plus, always:
   clamshell            keep running with the lid closed on an external screen
   lid close behavior   Smart (sleep, then hibernate after a delay on battery),
                        sleep, hibernate, lock, nothing, or system default —
-                       plus a log of what each closed lid cost in battery
+                       plus an optional log (sleep logging, off until you
+                       turn it on) of what each closed lid cost in battery
+  24-hour history      level, charger and screen-on per hour, from the file
+                       Omarchy's own battery service writes (usage.json)
   live power draw      watts on the bar, from the battery gauge (true
                        whole-system draw on battery) or the GPU sensor on AC
   suspend scheduling   through the user systemd manager — a Quickshell
@@ -60,8 +64,13 @@ Credits and sources, all MIT:
   system-sleep hook that logs battery % around every sleep. Adapted:
   PowerCore's session inhibit lock keeps owning docked behavior (no
   `HandleLidSwitchDocked` writes), a `system` mode restores platform
-  defaults, and zram-only swap reads as hibernation-not-ready.
+  defaults, zram-only swap reads as hibernation-not-ready, and the
+  sleep-logging hook is opt-in. Upstream copyright and MIT notice:
+  `THIRD_PARTY_NOTICES.md`.
   <https://github.com/Daferia/omarchy-lid-sleep>
+- **Omarchy's stock power panel** — the 24-hour history chart
+  (`usageChart`, merged from Omarchy 4.6); notice in
+  `THIRD_PARTY_NOTICES.md`. <https://github.com/omacom/omarchy>
 - **floscom.kbd-backlight** — keyboard backlight service pattern
   (brightnessctl via logind, ramping, single-writer LED discipline).
   <https://github.com/floscom/omarchy-kbd-backlight>
@@ -95,15 +104,32 @@ omarchy.power` puts the stock widget back.
 Root-free by default: everything above runs inside the shell process with
 user privileges — profiles via `omarchy-powerprofiles-set`, charge limit
 via UPower D-Bus (polkit allows the active session), keyboard backlight via
-`brightnessctl` (logind fallback), lid via a logind inhibitor held by a child
-process that dies with the shell.
+`brightnessctl` (logind fallback), the 24-hour history from the file
+Omarchy's own battery service writes, lid via a logind inhibitor held by a
+child process that dies with the shell.
+
+### What the plugin runs
+
+| What | Command | Privilege | Writes |
+|---|---|---|---|
+| Power profile | `omarchy-powerprofiles-list`, `omarchy-powerprofiles-set` | user | `~/.local/state/omarchy/powerprofiles/<source>` |
+| Battery stats | `omarchy-battery-status --shell` | user | nothing (reads) |
+| 24-hour history | `cat ~/.local/state/omarchy/battery/usage.json` | user | nothing (reads) |
+| Live power draw | `powerdraw.sh` (battery gauge, else GPU sensor) | user | nothing (reads) |
+| Charge limit | `upower` / `busctl` (UPower D-Bus) | user (polkit, active session) | the firmware threshold window |
+| Keyboard backlight | `brightnessctl` (logind fallback) | user | the LED brightness |
+| Idle timings | `omarchy-toggle-idle` | user | Omarchy's own idle settings |
+| Clamshell keep-running | `systemd-inhibit --what=handle-lid-switch` | user | nothing (holds a logind inhibitor while the shell lives) |
+| Lid state | `lidsleep.sh json` | user | nothing (reads) |
+| Test hibernate | `systemctl hibernate` | user (logind allows the active session) | nothing — it hibernates |
+| Apply a lid mode | `lidsleep.sh set <mode> [MINUTES]`, `lidsleep.sh delay MINUTES` | **root, in the floating terminal** | `/etc/systemd/logind.conf.d/30-powercore-lid.conf`; Smart also `/etc/systemd/sleep.conf.d/30-powercore-lid.conf`; then `systemctl kill -s HUP systemd-logind` |
+| Sleep logging (opt-in) | `lidsleep.sh logging on` / `logging off` | **root, in the floating terminal** | `on`: `/usr/lib/systemd/system-sleep/powercore-lid-log` and the choice marker `/var/lib/powercore-lid/logging`; the hook appends to `/var/lib/powercore-lid/history`. `off`: the hook and the marker go, the history stays |
+| Uninstall cleanup | `lidsleep.sh remove` | **root, in the floating terminal** | deletes both drop-ins, the hook and `/var/lib/powercore-lid/` (marker + history) |
 
 The lid-close modes are the one exception, and only when you apply one:
-applying writes systemd drop-ins under `/etc/systemd/logind.conf.d/` and
-`/etc/systemd/sleep.conf.d/` plus a battery-drain logging hook under
-`/usr/lib/systemd/system-sleep/`. That needs root, so PowerCore opens a
-floating terminal and asks for the sudo password there — nothing runs as
-root silently. `lidsleep.sh` (shipped in the plugin dir) is the whole
+applying writes the systemd drop-ins above. That needs root, so PowerCore
+opens a floating terminal and asks for the sudo password there — nothing
+runs as root silently. `lidsleep.sh` (shipped in the plugin dir) is the whole
 mechanism: `json`/`status` read state without root; `set`/`delay`/`remove`
 write the drop-ins via the elevated terminal; `system` mode deletes the
 drop-ins and restores platform defaults. `Test hibernate` runs
@@ -111,11 +137,28 @@ drop-ins and restores platform defaults. `Test hibernate` runs
 password. The plugin runs nothing else as root and installs no daemon,
 unit, or udev rule.
 
-Removal: `omarchy plugin disable gdeyoung.powercore && omarchy plugin remove
-gdeyoung.powercore`, then re-enable the stock widget with `omarchy plugin
-enable omarchy.power`. Before removing, set every "never" idle timing back to
-a real interval — the idle settings live in Omarchy's shell config and stay
-where the plugin left them.
+**Sleep logging is a choice, not a side effect.** The root hook that logs
+battery % around each sleep is installed only when you turn it on
+(`Sleep logging` in the panel, or `lidsleep.sh logging on`). Applying a lid
+mode never installs it: a hook left behind by v0.5.x is removed the next
+time a mode is applied, and the panel says whether logging is on, off, or
+was installed by an earlier version.
+
+Removal: run the cleanup **first**, while `lidsleep.sh` is still installed —
+it is the only thing that removes what the plugin wrote as root:
+
+```
+~/.config/omarchy/plugins/gdeyoung.powercore/lidsleep.sh remove   # sudo: both drop-ins, the hook, /var/lib/powercore-lid
+omarchy plugin disable gdeyoung.powercore && omarchy plugin remove gdeyoung.powercore
+omarchy plugin enable omarchy.power   # put the stock widget back
+```
+
+`lidsleep.sh remove` deletes exactly what this plugin wrote as root: the
+logind drop-in, the sleep drop-in, the sleep-logging hook, the
+logging-choice marker and the sleep history. It uses the same `sudo` path as
+the rest of the CLI — no new privilege surface. Before removing, set every
+"never" idle timing back to a real interval — the idle settings live in
+Omarchy's shell config and stay where the plugin left them.
 
 ## Bar interactions
 
@@ -126,12 +169,18 @@ where the plugin left them.
 
 ## Panel
 
-Hero (icon, status, percentage) → progress bar → battery stats and live
-draw (with an honest source label) → battery protection toggle → clamshell
-toggle → lid close behavior (applied-mode sentence, sleep-drain read-out,
-six exclusive modes, Smart's hibernate delay) → one section per power
-source: profile buttons, screensaver/lock/sleep dropdowns, keyboard
-backlight dropdown. Full keyboard navigation like the stock panel.
+Hero (state word first, then the rotating phrase, then the percentage) →
+level bar (no pulse) → stats as adjacent label · value pairs: time left /
+time to full / charge limit, power draw (`12.4 W` or `not measurable`),
+battery (`72 Wh · 34 cycles`), health → **LAST 24 HOURS** (24 columns, the
+charger strip, a hover tooltip) → battery protection → **WHEN THE LID
+CLOSES** (applied-mode sentence, six modes, Smart's hibernate delay,
+`Test hibernate` with its outcome, the sleep-logging switch) → **POWER PLAN**
+with `On battery` / `Plugged in` tabs: profile buttons, screensaver / lock /
+sleep dropdowns, keyboard backlight dropdown. Selected segments use the
+kit's `selected` button state; secondary labels are dimmed with
+`Qt.darker(fg, 1.3)` instead of opacity. Full keyboard navigation like the
+stock panel.
 
 ## Lid close behavior
 
@@ -143,9 +192,11 @@ PowerCore opens a floating terminal for the password, applies, and
 re-reads the real state (`lidsleep.sh json`); the panel always shows the
 applied truth, and a pending badge while desired ≠ applied. Hibernation
 must be set up first (`omarchy hibernation setup`); the panel gates Smart
-and Hibernate until it is. A system-sleep hook logs battery % around
-every sleep, so the panel can show what a closed lid actually cost —
-average %/hour for light sleep vs hibernate.
+and Hibernate until it is. Sleep logging is opt-in: turn it on in the panel
+and the panel can show what a closed lid actually cost — average %/hour for
+light sleep vs hibernate. The logger is a root hook, so it asks for the
+password in the floating terminal like the lid modes do; turning it off (or
+applying a lid mode while it is off) removes it again.
 
 The panel probes `lidsleep.sh` directly rather than going through a
 service facade: replacement bars (like ultrawide-bar) deliberately serve
@@ -203,8 +254,9 @@ v2 candidates, in demand order (community evidence in parentheses):
   battery service coexists, so a hardened re-implementation is safe.
 - **Time-remaining smoothing** — EMA over the gauge instead of UPower's raw
   jump (chronic distro-wide complaint, no Omarchy tool serves it).
-- **Usage history / cost trends** — macOS-style day/week/month (Omabat, 36
-  upvotes; energy-meter already proves the RAPL+amdgpu path).
+- **Usage history / cost trends** — the 24-hour view shipped in v0.6.0;
+  day/week/month (Omabat, 36 upvotes; energy-meter already proves the
+  RAPL+amdgpu path) is still open.
 - **Per-source lid actions** — powerplan's full matrix (suspend/ignore/lock/
   shutdown per source) instead of the single clamshell toggle.
 - **Dual battery** — BAT0+BAT1 display ([#7067](https://github.com/basecamp/omarchy/discussions/7067),
@@ -221,6 +273,42 @@ in the ecosystem yet ([#10431](https://github.com/omacom/omarchy/discussions/104
 is the open design).
 
 ## Changelog
+
+### v0.6.0
+
+Panel (design/merge-4.6-ux-spec.md) — the stock Omarchy 4.6 power-panel
+capabilities and the usability redesign, merged:
+
+- **LAST 24 HOURS** — the battery history Omarchy's own service writes
+  (`~/.local/state/omarchy/battery/usage.json`), read through a
+  deadline-wrapped `cat`: 24 hourly columns, the charger strip, a hover
+  tooltip, and honest empty states (no file yet, unreadable, partial day).
+- **One POWER PLAN section** with `On battery` / `Plugged in` tabs, instead
+  of two stacked per-source blocks; the tab and the selected profile use
+  the kit's `selected` button state.
+- The hero leads with a state word (`CHARGING`, `ON BATTERY`, …) before the
+  rotating phrase, and the charge bar no longer pulses.
+- Stats are adjacent label · value pairs with real values — power draw
+  `12.4 W` or `not measurable`, battery `72 Wh · 34 cycles`, health.
+- The lid section is **WHEN THE LID CLOSES** with conditional rows, and
+  `Test hibernate` shows its outcome instead of nothing.
+- Secondary labels are dimmed with `Qt.darker(fg, 1.3)` instead of opacity
+  grays; the keyboard-backlight row stays.
+
+Marketplace reviews answered:
+
+- **#12627** — `lidsleep.sh`'s `write_root_file` read stdin instead of its
+  content argument, so the drop-ins were truncated (or the script hung on
+  the terminal) and `set lock` never installed `HandleLidSwitch=lock`. It
+  now writes the content it is given.
+- **#16196** (Omarchy plugin marketplace review, 2026-12-03) — sleep
+  logging is now an explicit choice: applying a lid mode never installs the
+  root hook, a hook left by v0.5.x is removed when a mode is applied, and
+  the panel reports whether logging is on, off, or was installed by an
+  earlier version. `lidsleep.sh remove` deletes every root file the plugin
+  writes (both drop-ins, the hook, the choice marker and the history), and
+  the README removal steps run it first. The Daferia helper's copyright and
+  MIT notice now ship in `THIRD_PARTY_NOTICES.md`.
 
 ### v0.5.1
 
@@ -262,4 +350,7 @@ Deploy a local checkout: copy the repo to
 
 ## License
 
-MIT
+MIT. `lidsleep.sh` incorporates code from
+[Daferia/omarchy-lid-sleep](https://github.com/Daferia/omarchy-lid-sleep)
+(MIT) and the history chart from [Omarchy](https://github.com/omacom/omarchy)
+(MIT); their notices are in `THIRD_PARTY_NOTICES.md`.

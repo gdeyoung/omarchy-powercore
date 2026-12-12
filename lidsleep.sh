@@ -1,14 +1,18 @@
 #!/bin/bash
 # lidsleep.sh — what the laptop does when the lid closes (gdeyoung.powercore).
 #
-# Mechanism vendored from Daferia/omarchy-lid-sleep (MIT), commit 64eadcd
-# 2026-10-22: systemd logind/sleep drop-ins + a system-sleep hook that logs
-# battery % around each sleep. Adaptations for PowerCore:
+# Mechanism vendored from Daferia/omarchy-lid-sleep (MIT), file bin/lid-sleep
+# at commit 64eadcd (2026-10-22): systemd logind/sleep drop-ins + a
+# system-sleep hook that logs battery % around each sleep. The upstream
+# copyright and MIT permission notice ship in THIRD_PARTY_NOTICES.md at the
+# plugin root. Adaptations for PowerCore:
 #   - "system" mode removes the drop-ins (platform default behavior)
 #   - HandleLidSwitchDocked is NEVER written here: PowerCore's session
 #     inhibit lock owns clamshell/docked behavior dynamically
 #   - delay is an integer minute count; the panel offers 15/30/60/120/180
 #   - hibernate readiness also rejects zram-only swap (zram cannot hibernate)
+#   - the sleep-logging hook is opt-in (`logging on`), never a side effect of
+#     applying a mode; `remove` deletes every root file written here
 #
 # Modes:
 #   smart    lid closed -> suspend, then hibernate after the delay (battery
@@ -19,13 +23,16 @@
 #   ignore   do nothing
 #   system   remove PowerCore's drop-ins; logind defaults apply
 #
-# Root is required only for set/delay/remove; json/status/history read.
+# Root is required only for set/delay/logging/remove; json/status/history read.
 set -euo pipefail
 
 LOGIND_CONF=/etc/systemd/logind.conf.d/30-powercore-lid.conf
 SLEEP_CONF=/etc/systemd/sleep.conf.d/30-powercore-lid.conf
 HOOK=/usr/lib/systemd/system-sleep/powercore-lid-log
 STATE_DIR=/var/lib/powercore-lid
+# Exists iff the user turned sleep logging on. A hook without it was left by
+# an earlier version, which installed one with every mode.
+LOGGING_FLAG=$STATE_DIR/logging
 
 SUDO=sudo; [[ $EUID -eq 0 ]] && SUDO=
 
@@ -38,9 +45,12 @@ Usage: lidsleep.sh <command>
   set smart [MINUTES]       Sleep, then hibernate after MINUTES (default 60)
   set suspend|hibernate|lock|ignore|system
   delay MINUTES             Change the smart-mode hibernate delay
+  logging on|off            Opt in/out of the root hook that logs battery %
+                            around each sleep (off unless you turn it on)
   history                   Battery used during each recent sleep
   test-hibernate            Hibernate right now to verify resume works
-  remove                    Remove all PowerCore lid settings and the logger
+  remove                    Remove all PowerCore lid settings, the logger and
+                            its history
 
 MINUTES: integer 5..720 (panel offers 15/30/60/120/180).
 USAGE
@@ -56,15 +66,25 @@ valid_minutes() {
   [[ $1 =~ ^[0-9]+$ ]] && (( $1 >= 5 && $1 <= 720 ))
 }
 
-write_root_file() { # path; content on stdin
+write_root_file() { # path; content as $2, or on stdin (heredoc)
   $SUDO install -d -m 755 "$(dirname "$1")"
-  $SUDO tee "$1" >/dev/null
+  if [[ $# -ge 2 ]]; then
+    # The drop-in callers pass their content as $2 (upstream's form). v0.5.1
+    # read stdin here instead: `tee` truncated the drop-in to nothing, or
+    # sat on the terminal — `set lock` never installed HandleLidSwitch=lock.
+    printf '%s\n' "$2" | $SUDO tee "$1" >/dev/null
+  else
+    $SUDO tee "$1" >/dev/null
+  fi
 }
 
 reload_logind() {
   # SIGHUP makes logind re-read config without ending the session.
   $SUDO systemctl kill -s HUP systemd-logind
 }
+
+hook_installed() { [[ -e $HOOK ]]; }
+logging_chosen() { [[ -f $LOGGING_FLAG ]]; }
 
 install_hook() {
   write_root_file "$HOOK" <<'HOOK_EOF'
@@ -80,6 +100,24 @@ tail -n 400 /var/lib/powercore-lid/history > /var/lib/powercore-lid/history.tmp 
 logger -t powercore-lid "$1 $2 (${SYSTEMD_SLEEP_ACTION:-$2}) battery=${pct}%"
 HOOK_EOF
   $SUDO chmod 755 "$HOOK"
+  $SUDO install -d -m 755 "$STATE_DIR"
+  $SUDO touch "$LOGGING_FLAG"
+}
+
+remove_hook() {
+  $SUDO rm -f "$HOOK" "$LOGGING_FLAG"
+}
+
+# The hook is the user's choice, never a side effect of a lid mode. Applying
+# a mode only reconciles the two: chosen -> installed (refreshed), not chosen
+# -> absent. That second arm also retires a hook an earlier version installed
+# without asking.
+sync_hook_with_choice() {
+  if logging_chosen; then
+    install_hook
+  elif hook_installed; then
+    remove_hook
+  fi
 }
 
 apply_mode() { # logind action (may be empty = remove), delay minutes
@@ -107,7 +145,7 @@ HibernateOnACPower=no"
     $SUDO rm -f "$SLEEP_CONF"
   fi
 
-  install_hook
+  sync_hook_with_choice
   reload_logind
 }
 
@@ -143,6 +181,26 @@ cmd_delay() {
   echo "Hibernate delay set to ${delay}min."
 }
 
+# Sleep logging is an explicit choice. `on` installs the root hook and
+# records the choice; `off` removes both (the history already written stays
+# until `remove`).
+cmd_logging() {
+  case ${1:-} in
+    on)
+      install_hook
+      echo "Sleep logging on: battery % is noted around each sleep ($HOOK)."
+      ;;
+    off)
+      remove_hook
+      echo "Sleep logging off: the hook is removed; past history stays."
+      ;;
+    *)
+      echo "Usage: lidsleep.sh logging on|off" >&2
+      exit 1
+      ;;
+  esac
+}
+
 # Pair each "pre" line with the next "post" line; $4 is the FINAL action
 # (suspend vs hibernate after a suspend-then-hibernate escalation).
 history_awk='
@@ -157,7 +215,7 @@ history_awk='
 
 cmd_history() {
   if [[ ! -x $HOOK ]]; then
-    echo "Not recording: no lid mode has been applied yet. Run: lidsleep.sh set smart"
+    echo "Not recording: sleep logging is off. Run: lidsleep.sh logging on"
     return
   fi
   [[ -s $STATE_DIR/history ]] || { echo "No sleep history yet. Close the lid for a while first."; return; }
@@ -171,6 +229,11 @@ cmd_status() {
   [[ -n $d ]] && echo "Hibernate after:     $d (battery only)"
   echo "Sleep type:          $(cat /sys/power/mem_sleep)"
   echo "Hibernation ready:   $(hibernation_ready && echo yes || echo no)"
+  if [[ -x $HOOK ]]; then
+    echo "Sleep logging:       on$(logging_chosen || echo " (installed by an earlier version; applying a lid mode turns it off)")"
+  else
+    echo "Sleep logging:       off"
+  fi
   echo
   echo "Recent sleeps:"
   cmd_history | sed 's/^/  /'
@@ -196,21 +259,26 @@ json_awk='
   }
   /^HibernateDelaySec=/ { v=$0; sub(/^[^=]*=/, "", v); delayMin=mins(v) }
   END {
-    printf "{\"mode\":\"%s\",\"delayMin\":%d,\"hibernationReady\":%s",
-      mode, delayMin, (ready == "true" ? "true" : "false")
+    printf "{\"mode\":\"%s\",\"delayMin\":%d,\"hibernationReady\":%s,\"logging\":\"%s\"",
+      mode, delayMin, (ready == "true" ? "true" : "false"), logging
   }'
 
 cmd_json() {
-  local ready=false recording=false
+  local ready=false recording=false logging=off
   hibernation_ready && ready=true
   [[ -x $HOOK ]] && recording=true
+  # "on" = chosen and installed, "legacy" = installed by an earlier version
+  # without a choice, "off" = no hook.
+  if [[ -e $HOOK ]]; then
+    if logging_chosen; then logging=on; else logging=legacy; fi
+  fi
   local cfg
   cfg=$(systemd-analyze cat-config systemd/logind.conf systemd/sleep.conf 2>/dev/null || true)
   # systemd-analyze prints file headers as "# path"; strip them so only
   # effective directives remain for the awk below.
   cfg=$(printf '%s\n' "$cfg" | grep -vE '^\s*#' || true)
   local head
-  head=$(printf '%s\n' "$cfg" | awk -v ready="$ready" "$json_awk")
+  head=$(printf '%s\n' "$cfg" | awk -v ready="$ready" -v logging="$logging" "$json_awk")
   local hist=""
   # Buffer pairs in awk and emit only the last 20 — a byte-level tail could
   # chop the JSON mid-token.
@@ -228,16 +296,20 @@ cmd_json() {
   printf '%s,"recording":%s,"history\":[%s]}\n' "$head" "$recording" "$hist"
 }
 
+# Everything this script can leave behind as root: both drop-ins, the hook,
+# the logging-choice marker and the history the hook wrote.
 cmd_remove() {
   $SUDO rm -f "$LOGIND_CONF" "$SLEEP_CONF" "$HOOK"
+  $SUDO rm -rf -- "$STATE_DIR"
   reload_logind
-  echo "Removed. Lid close is back to the system default; drain logging is off."
+  echo "Removed. Lid close is back to the system default; the sleep log and its history are gone."
 }
 
 case ${1:-status} in
   status) cmd_status ;;
   set) shift; cmd_set "$@" ;;
   delay) shift; cmd_delay "$@" ;;
+  logging) shift; cmd_logging "$@" ;;
   history) cmd_history ;;
   json) cmd_json ;;
   test-hibernate) echo "Hibernating in 3s... power on again to resume."; sleep 3; systemctl hibernate ;;
