@@ -171,14 +171,6 @@ function parseLidProbe(raw) {
   return String(raw || "").trim().length > 0
 }
 
-// Section header per source. The NOW marker only means something when there is
-// another source to switch to.
-function sourceHeader(source, current, sources) {
-  var list = Array.isArray(sources) ? sources : SOURCES
-  var label = sourceLabel(source).toUpperCase()
-  return list.length > 1 && current ? label + "  \u00b7  NOW" : label
-}
-
 function normalizeDelay(value, fallback) {
   if (value === undefined || value === null || value === "") return fallback
   var n = Number(value)
@@ -438,6 +430,9 @@ function parseLidState(jsonText) {
     delayMin: isFinite(delay) ? Math.round(delay) : 0,
     hibernationReady: !!(o.hibernationReady || o.hibernateReady),
     recording: !!o.recording,
+    // "on" = chosen and installed, "legacy" = installed by an earlier
+    // version without a choice, "off" = no hook.
+    logging: o.logging === "on" || o.logging === "legacy" ? o.logging : "off",
     history: hist
   }
 }
@@ -513,6 +508,279 @@ function lidApplyCommand(helperPath, mode, delayMin) {
   if (m === "smart")
     return "sudo " + helperPath + " set smart " + normalizeLidDelay(delayMin, 60)
   return "sudo " + helperPath + " set " + m
+}
+
+// The sleep-logging choice is its own elevated run, same terminal and same
+// sudo path as the apply: installing the root hook is never a side effect of
+// a lid mode.
+function lidLoggingCommand(helperPath, on) {
+  return "sudo " + helperPath + " logging " + (on ? "on" : "off")
+}
+
+// ---- Panel read-outs (v0.6.0 UX spec) -------------------------------------
+// The words the panel shows are decided here, so the tests can pin them;
+// the QML only renders.
+
+// `~/.local/state/omarchy/battery/usage.json`, written hourly by Omarchy's
+// first-party battery service: hour buckets keyed by the hour's start in
+// epoch seconds. {} for an empty file (nothing recorded yet), null for
+// anything that is not a JSON object — the panel then says "unavailable"
+// instead of "no history".
+function parseUsage(raw) {
+  var text = String(raw === undefined || raw === null ? "" : raw)
+  if (text.replace(/^\s+|\s+$/g, "") === "")
+    return {}
+  var parsed = null
+  try {
+    parsed = JSON.parse(text)
+  } catch (e) {
+    return null
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed))
+    return null
+  return parsed
+}
+
+// The last 24 hours, oldest first. Ported from the stock power panel
+// (panels/power/Model.js usageChart): one column per hour with `level`
+// (-1 = no reading), `measured`, and the screen/plugged seconds clipped to
+// the hour. Hours between two readings are interpolated so the bar has no
+// holes but stay unmeasured. `hours` null (a file that is not the expected
+// JSON) yields an empty, invalid chart.
+function usageChart(hours, nowSeconds) {
+  var invalid = hours === null
+  var tallies = invalid || hours === undefined ? {} : hours
+  var now = Number(nowSeconds)
+  if (!isFinite(now) || now <= 0)
+    now = Math.floor(Date.now() / 1000)
+  var current = now - now % 3600
+  var columns = []
+  for (var i = 23; i >= 0; i--) {
+    var start = current - i * 3600
+    var hour = tallies[start] || {}
+    columns.push({
+      start: start,
+      level: typeof hour.level === "number" ? hour.level : -1,
+      measured: typeof hour.level === "number",
+      screen: Math.min(3600, hour.screen || 0),
+      plugged: Math.min(3600, hour.plugged || 0),
+      change: 0
+    })
+  }
+
+  var before = -1
+  for (var c = 0; c < columns.length; c++) {
+    if (!columns[c].measured) continue
+    if (before >= 0) {
+      for (var gap = before + 1; gap < c; gap++)
+        columns[gap].level = columns[before].level + (columns[c].level - columns[before].level) * (gap - before) / (c - before)
+    }
+    before = c
+  }
+
+  var screen = 0
+  var used = 0
+  for (var n = 0; n < columns.length; n++) {
+    screen += columns[n].screen
+    used += (tallies[columns[n].start] || {}).used || 0
+    if (n > 0 && columns[n - 1].level >= 0 && columns[n].level >= 0)
+      columns[n].change = columns[n].level - columns[n - 1].level
+  }
+  return { columns: columns, screen: screen, used: used, invalid: invalid }
+}
+
+// Which of the four chart states the panel shows.
+function historyState(chart, exitCode) {
+  var columns = chart && chart.columns ? chart.columns : []
+  var measured = 0
+  for (var i = 0; i < columns.length; i++)
+    if (columns[i].measured) measured++
+  if (measured >= 24) return "full"
+  if (measured > 0) return "partial"
+  if (chart && chart.invalid) return "unavailable"
+  var code = Number(exitCode)
+  // exit 1: the file is not there yet — the battery service writes it hourly
+  // and may never have run. That is "no history", not a failure.
+  if (code === 0 || code === 1 || code === -1) return "none"
+  return "unavailable"
+}
+
+// "45 min", "3 h", "2 h 36 min" for a span of seconds.
+function usageDuration(seconds) {
+  var minutes = Math.round(Math.max(0, Number(seconds) || 0) / 60)
+  if (minutes < 60) return minutes + " min"
+  var h = Math.floor(minutes / 60)
+  var m = minutes % 60
+  return m === 0 ? h + " h" : h + " h " + m + " min"
+}
+
+// The hovered column: "10:00 – 11:00 used 10%", "10:00 – 11:00 gained 25%",
+// or just the hour when nothing moved. `formatTime` renders an epoch hour.
+function usageHourText(column, formatTime) {
+  if (!column) return ""
+  var from = formatTime(column.start)
+  var to = formatTime(column.start + 3600)
+  var hour = from + " – " + to
+  var level = Number(column.level)
+  var change = Math.abs(Number(column.change) || 0)
+  // A single-digit change keeps a decimal, unless that decimal is zero.
+  var rounded = change < 9.95 ? Math.round(change * 10) / 10 : Math.round(change)
+  if (!isFinite(level) || level < 0 || rounded === 0) return hour
+  var text = rounded % 1 === 0 ? String(Math.round(rounded)) : String(rounded)
+  return hour + " " + (Number(column.change) > 0 ? "gained " : "used ") + text + "%"
+}
+
+// The chart's summary: "since 08:00", "screen on 2 h 36 min", "used 44%".
+// The "since" part only when the day is partial.
+function usageSummaryParts(chart, formatTime) {
+  var parts = []
+  var columns = chart && chart.columns ? chart.columns : []
+  var first = -1
+  var measured = 0
+  for (var i = 0; i < columns.length; i++) {
+    if (!columns[i].measured) continue
+    if (first < 0) first = columns[i].start
+    measured++
+  }
+  if (measured === 0) return parts
+  if (measured < 24) parts.push("since " + formatTime(first))
+  parts.push("screen on " + usageDuration(chart.screen))
+  parts.push("used " + Math.round(chart.used) + "%")
+  return parts
+}
+
+// The hero leads with a state word; the rotating phrase follows it.
+function heroStatusText(stateWord, phrase) {
+  var word = String(stateWord === undefined || stateWord === null ? "" : stateWord)
+  var tail = String(phrase === undefined || phrase === null ? "" : phrase)
+  if (!word) return tail
+  if (!tail) return word
+  return word + " · " + tail
+}
+
+// Which hero state the machine is in.
+function powerStateKind(batteryPresent, onBattery, state, fraction, states, thresholdActive, fullyCharged) {
+  if (!batteryPresent) return "noBattery"
+  if (onBattery) return Number(fraction) <= GAUGE_LOW ? "low" : "onBattery"
+  if (thresholdActive) return "held"
+  if (fullyCharged) return "full"
+  if (states && state === states.Charging) return "charging"
+  return "unknown"
+}
+
+// The word the hero leads with.
+function powerStateWord(kind, chargeLimitText, activeProfile) {
+  if (kind === "noBattery") return heroFallbackStatus(null, false, null, activeProfile)
+  if (kind === "onBattery") return "On battery"
+  if (kind === "low") return "Low battery"
+  if (kind === "charging") return "Charging"
+  if (kind === "full") return "Fully charged"
+  if (kind === "held") return chargeLimitWord(chargeLimitText)
+  return "State unknown"
+}
+
+// "Held at 80%" when the limit reads as a number, else "Holding charge".
+function chargeLimitWord(chargeLimitText) {
+  var text = String(chargeLimitText === undefined || chargeLimitText === null ? "" : chargeLimitText)
+  var m = text.match(/[0-9]+/)
+  return m ? "Held at " + m[0] + "%" : "Holding charge"
+}
+
+// Stat A: what the battery is doing right now.
+function powerStat(kind, timeText, chargeLimitText) {
+  var time = String(timeText === undefined || timeText === null ? "" : timeText).trim()
+  if (kind === "held")
+    return { label: "Charge limit", value: String(chargeLimitText === undefined || chargeLimitText === null ? "" : chargeLimitText) }
+  if (kind === "full") return { label: "Charge", value: "Full" }
+  if (kind === "unknown") return { label: "Charge", value: "unknown" }
+  return { label: kind === "charging" ? "Time to full" : "Time left", value: time }
+}
+
+// Stat B: watts, or the words that say why there are none.
+function drawStatText(watts) {
+  var n = Number(watts)
+  if (!isFinite(n) || n <= 0) return "not measurable"
+  return formatWatts(n)
+}
+
+// Why there is a power-draw number, or why there is not.
+function drawTooltipText(method, exitCode) {
+  if (method === "battery") return "Battery gauge (whole system)"
+  if (method === "gpu") return "GPU sensor (SoC only, on AC)"
+  var code = Number(exitCode)
+  if (isFinite(code) && code !== 0 && code !== -1)
+    return "Power draw probe exited " + code + " — retrying"
+  return drawUnavailableNote()
+}
+
+function drawUnavailableNote() {
+  return "No sensor reports system power draw on this machine."
+}
+
+// Stat C: "72 Wh · 34 cycles" — each part that was read, dropped when it was
+// not; nothing read at all says so.
+function batteryStatText(size, cycles) {
+  var parts = []
+  var sizeText = String(size === undefined || size === null ? "" : size).trim()
+  if (sizeText !== "")
+    parts.push(sizeText.replace(/^(\d+(?:\.\d+)?)(Wh|mWh|kWh)$/i, "$1 $2"))
+  var cycleText = String(cycles === undefined || cycles === null ? "" : cycles).trim()
+  if (cycleText !== "")
+    parts.push(cycleText + " cycles")
+  return parts.length > 0 ? parts.join(" · ") : "no reading"
+}
+
+// Stat D: health, same rule.
+function healthStatText(health) {
+  var text = String(health === undefined || health === null ? "" : health).trim()
+  return text === "" ? "no reading" : text
+}
+
+// The plan's fields, in order. The keyboard light only exists on a machine
+// with an LED.
+function planFields(kbdAvailable) {
+  var fields = [
+    { key: "screensaver", label: "Screensaver", kind: "delay" },
+    { key: "lock", label: "Auto-lock", kind: "delay" },
+    { key: "sleep", label: "Sleep after lock", kind: "delay" }
+  ]
+  if (kbdAvailable)
+    fields.push({ key: "kbdBacklight", label: "Keyboard light", kind: "kbd" })
+  return fields
+}
+
+// One line under the plan's tabs: what editing this source does, and when
+// the other source's plan takes over.
+function planNote(source, live, lockNever) {
+  if (live)
+    return lockNever ? "auto-lock is Never — sleep after lock is not used" : "in use now — changes apply at once"
+  return source === "battery" ? "starts when you unplug" : "starts when you plug in"
+}
+
+// The hibernate test's own outcome, on the button.
+function hibernateTestLabel(running, exitCode) {
+  if (running) return "Hibernating…"
+  var code = Number(exitCode)
+  if (code === 0) return "Resumed OK"
+  if (code > 0) return "Failed — exit " + code
+  return "Test hibernate"
+}
+
+// The clamshell switch's caption, docked only.
+function clamshellCaption(checked) {
+  return checked ? "The session stays on when the lid closes" : "The mode below also applies while docked"
+}
+
+// Evidence: "0.9%/h" for a sleep type that was logged, "not yet" otherwise.
+function drainStatText(summary) {
+  if (!summary) return "not yet"
+  return drainLabel(summary.perHour)
+}
+
+// The last sleep's length and what it cost: "3 h 33 min · 96% → 94%".
+function lastSleepTooltip(last) {
+  if (!last) return ""
+  return lidDurationLabel(last.minutes) + " · " + last.from + "% → " + last.to + "%"
 }
 
 // ---- Battery hero, ported from the first-party power panel so both panels
@@ -777,6 +1045,29 @@ if (typeof module !== "undefined") {
     lidDelayOptions: lidDelayOptions,
     lidDurationLabel: lidDurationLabel,
     lidApplyCommand: lidApplyCommand,
+    lidLoggingCommand: lidLoggingCommand,
+    parseUsage: parseUsage,
+    usageChart: usageChart,
+    historyState: historyState,
+    usageDuration: usageDuration,
+    usageHourText: usageHourText,
+    usageSummaryParts: usageSummaryParts,
+    heroStatusText: heroStatusText,
+    powerStateKind: powerStateKind,
+    powerStateWord: powerStateWord,
+    chargeLimitWord: chargeLimitWord,
+    powerStat: powerStat,
+    drawStatText: drawStatText,
+    drawTooltipText: drawTooltipText,
+    drawUnavailableNote: drawUnavailableNote,
+    batteryStatText: batteryStatText,
+    healthStatText: healthStatText,
+    planFields: planFields,
+    planNote: planNote,
+    hibernateTestLabel: hibernateTestLabel,
+    clamshellCaption: clamshellCaption,
+    drainStatText: drainStatText,
+    lastSleepTooltip: lastSleepTooltip,
     parseKeyValue: parseKeyValue,
     batteryFraction: batteryFraction,
     chargeThresholdActive: chargeThresholdActive,
@@ -797,7 +1088,6 @@ if (typeof module !== "undefined") {
     sourceLabel: sourceLabel,
     hardware: hardware,
     parseLidProbe: parseLidProbe,
-    sourceHeader: sourceHeader,
     heroTitle: heroTitle,
     heroFallbackStatus: heroFallbackStatus,
     normalizeDelay: normalizeDelay,

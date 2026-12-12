@@ -42,6 +42,7 @@ var DEADLINE_MS = {
   charge: 2000,    // busctl charge-threshold properties
   chargeSet: 5000, // busctl EnableChargeThreshold — fire-and-forget
   battery: 2000,   // omarchy-battery-status --shell — panel poll
+  usage: 2000,     // cat ~/.local/state/omarchy/battery/usage.json — panel history, 60 s
   stayAwake: 2000  // indicators/stay-awake presence
 }
 

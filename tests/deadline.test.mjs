@@ -63,6 +63,8 @@ const qmlContext = {
     pluginDir: root,
     lidScriptPath: path.join(root, "lidsleep.sh"),
     indicatorsDir: path.join(process.env.HOME, ".local/state/omarchy/indicators"),
+    // Panel.qml's usagePath (XDG_STATE_HOME || HOME/.local/state) + battery/usage.json
+    usagePath: (process.env.XDG_STATE_HOME || path.join(process.env.HOME, ".local/state")) + "/omarchy/battery/usage.json",
     kbdLedName: "asus::kbd_backlight",
   },
 };
@@ -157,6 +159,7 @@ test("the real probes finish well inside their deadlines", () => {
     ["lid probe", qmlCommand(serviceQml, "id: lidProbeProc"), Probe.DEADLINE_MS.lidProbe],
     ["stay-awake probe", qmlCommand(serviceQml, "id: stayAwakeProbe"), Probe.DEADLINE_MS.stayAwake],
     ["battery status", qmlCommand(panelQml, "id: batteryProc"), Probe.DEADLINE_MS.battery],
+    ["battery history", qmlCommand(panelQml, "id: usageProc"), Probe.DEADLINE_MS.usage],
     ["profiles", qmlCommand(serviceQml, "id: profilesProc"), Probe.DEADLINE_MS.profiles],
     ...(led ? [["kbd read", qmlCommand(serviceQml, "id: kbdReadProc"), Probe.DEADLINE_MS.kbdRead]] : []),
   ];

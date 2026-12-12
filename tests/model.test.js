@@ -375,7 +375,9 @@ const panelSrc = fs.readFileSync(path.join(__dirname, "..", "Panel.qml"), "utf8"
 const serviceSrc = fs.readFileSync(path.join(__dirname, "..", "Service.qml"), "utf8")
 
 test("Panel carries the lid section wired to the service", () => {
-  assert.ok(panelSrc.includes("LID CLOSE · UNDOCKED"))
+  // v0.6.0: the header says WHEN, not which toggle it used to sit under.
+  assert.ok(panelSrc.includes("WHEN THE LID CLOSES"))
+  assert.ok(!panelSrc.includes("LID CLOSE · UNDOCKED"))
   // Panel-autonomous lid path: probes and applies directly (replacement bars
   // serve a service-less facade), persists via the bar entry API.
   assert.ok(panelSrc.includes("id: lidProc"))
@@ -392,4 +394,277 @@ test("Service exposes the lid contract end to end", () => {
   assert.ok(serviceSrc.includes("function refreshLidState()"))
   assert.ok(serviceSrc.includes("Model.lidApplyCommand"))
   assert.ok(serviceSrc.includes("lidsleep.sh"))
+})
+
+// ---- v0.6.0: the 4.6 merge UX spec (design/merge-4.6-ux-spec.md §10) ----
+// Every new pure Model function, pinned on the exact strings the spec names.
+
+const HOUR = 3600
+// A 10:00 UTC hour boundary, so a UTC formatter below reads "10:00".
+const T0 = Date.UTC(2026, 11, 12, 10, 0, 0) / 1000
+const hhmm = (seconds) => new Date(seconds * 1000).toISOString().slice(11, 16)
+const bucket = (level, extra) => Object.assign({ screen: 0, plugged: 0, used: 0, level: level }, extra || {})
+
+test("parseUsage reads the hour map; an empty file is no history, garbage is not a chart", () => {
+  const raw = JSON.stringify({ [T0]: bucket(96, { screen: 115, used: 1 }) })
+  const parsed = Model.parseUsage(raw)
+  assert.equal(parsed[T0].level, 96)
+  assert.deepEqual(Model.parseUsage("{}"), {})
+  assert.deepEqual(Model.parseUsage(""), {})
+  assert.deepEqual(Model.parseUsage("  \n"), {})
+  assert.equal(Model.parseUsage("not json"), null)
+  assert.equal(Model.parseUsage("[1,2]"), null)
+  assert.equal(Model.parseUsage("42"), null)
+})
+
+test("usageChart lays 24 hour columns oldest first, as the stock chart does", () => {
+  const now = T0 + 3 * HOUR + 1800 // inside the 13:00 hour
+  const hours = {}
+  hours[T0] = bucket(90, { screen: 600, used: 4 })
+  hours[T0 + 2 * HOUR] = bucket(80, { screen: 1200, plugged: 3600, used: 2 })
+  const chart = Model.usageChart(hours, now)
+  assert.equal(chart.invalid, false)
+  assert.equal(chart.columns.length, 24)
+  // Oldest first: the first column is 23 hours before the current hour.
+  assert.equal(chart.columns[0].start, T0 + 3 * HOUR - 23 * HOUR)
+  const c = chart.columns
+  assert.deepEqual([c[20].start, c[20].level, c[20].measured], [T0, 90, true])
+  // The hour between the two readings is interpolated, still unmeasured.
+  assert.deepEqual([c[21].start, c[21].level, c[21].measured], [T0 + HOUR, 85, false])
+  assert.deepEqual([c[22].start, c[22].level, c[22].plugged], [T0 + 2 * HOUR, 80, 3600])
+  assert.equal(c[23].measured, false, "the current hour has no bucket yet")
+  assert.equal(c[23].level, -1, "nothing after the last reading to interpolate from")
+  assert.equal(c[19].measured, false)
+  assert.equal(chart.screen, 1800)
+  assert.equal(chart.used, 6)
+})
+
+test("usageChart interpolates a gap between two readings and keeps it unmeasured", () => {
+  const now = T0 + 23 * HOUR
+  const hours = {}
+  hours[T0] = bucket(90) // column 0
+  hours[T0 + 3 * HOUR] = bucket(60) // column 3
+  const c = Model.usageChart(hours, now).columns
+  assert.equal(c[0].level, 90)
+  assert.equal(c[1].measured, false)
+  assert.ok(Math.abs(c[1].level - 80) < 1e-9)
+  assert.ok(Math.abs(c[2].level - 70) < 1e-9)
+  assert.equal(c[3].level, 60)
+  assert.equal(c[1].change, -10)
+  assert.equal(c[3].change, -10)
+})
+
+test("historyState names the four chart states", () => {
+  const empty = Model.usageChart({}, T0)
+  assert.equal(Model.historyState(empty, 0), "none")
+  assert.equal(Model.historyState(empty, 1), "none", "cat: the file does not exist yet")
+  assert.equal(Model.historyState(empty, -1), "none", "before the first probe")
+  assert.equal(Model.historyState(empty, 124), "unavailable", "probe died at its deadline")
+  assert.equal(Model.historyState(empty, 2), "unavailable")
+  assert.equal(Model.historyState(Model.usageChart(null, T0), 0), "unavailable", "invalid JSON")
+  const hours = {}
+  for (let i = 0; i < 4; i++) hours[T0 + 20 * HOUR + i * HOUR] = bucket(50)
+  assert.equal(Model.historyState(Model.usageChart(hours, T0 + 23 * HOUR), 0), "partial")
+  const full = {}
+  for (let i = 0; i < 24; i++) full[T0 + i * HOUR] = bucket(50)
+  assert.equal(Model.historyState(Model.usageChart(full, T0 + 23 * HOUR), 0), "full")
+})
+
+test("usageDuration reads like the stock panel's footer", () => {
+  assert.equal(Model.usageDuration(0), "0 min")
+  assert.equal(Model.usageDuration(45 * 60), "45 min")
+  assert.equal(Model.usageDuration(2 * HOUR + 36 * 60), "2 h 36 min")
+  assert.equal(Model.usageDuration(3 * HOUR), "3 h")
+})
+
+test("usageHourText is the hovered hour's sentence", () => {
+  const col = { start: T0, level: 90, change: -10, measured: true }
+  assert.equal(Model.usageHourText(col, hhmm), "10:00 – 11:00 used 10%")
+  assert.equal(Model.usageHourText({ ...col, change: 25 }, hhmm), "10:00 – 11:00 gained 25%")
+  assert.equal(Model.usageHourText({ ...col, change: -4.5 }, hhmm), "10:00 – 11:00 used 4.5%")
+  assert.equal(Model.usageHourText({ ...col, change: -4 }, hhmm), "10:00 – 11:00 used 4%")
+  assert.equal(Model.usageHourText({ ...col, change: 4 }, hhmm), "10:00 – 11:00 gained 4%")
+  assert.equal(Model.usageHourText({ ...col, change: 0 }, hhmm), "10:00 – 11:00")
+  assert.equal(Model.usageHourText({ ...col, level: -1, change: 0 }, hhmm), "10:00 – 11:00")
+  assert.equal(Model.usageHourText(null, hhmm), "")
+})
+
+test("usageSummaryParts adds a since only to a partial day", () => {
+  const hours = {}
+  hours[T0] = bucket(96, { screen: HOUR, used: 40 })
+  hours[T0 + HOUR] = bucket(80, { screen: HOUR, used: 4 })
+  hours[T0 + 2 * HOUR] = bucket(70, { screen: 36 * 60 })
+  const partial = Model.usageChart(hours, T0 + 5 * HOUR)
+  assert.deepEqual(Model.usageSummaryParts(partial, hhmm), ["since 10:00", "screen on 2 h 36 min", "used 44%"])
+  const fullHours = {}
+  for (let i = 0; i < 24; i++) fullHours[T0 + i * HOUR] = bucket(50, { screen: HOUR, used: 1 })
+  const full = Model.usageChart(fullHours, T0 + 23 * HOUR)
+  assert.deepEqual(Model.usageSummaryParts(full, hhmm), ["screen on 24 h", "used 24%"])
+  assert.deepEqual(Model.usageSummaryParts(Model.usageChart({}, T0), hhmm), [])
+})
+
+test("heroStatusText leads with the state word", () => {
+  assert.equal(Model.heroStatusText("Charging", "Injecting electrons"), "Charging · Injecting electrons")
+  assert.equal(Model.heroStatusText("Fully charged", ""), "Fully charged")
+  assert.equal(Model.heroStatusText("Low battery"), "Low battery")
+  assert.equal(Model.heroStatusText("", "Slurping power"), "Slurping power")
+})
+
+test("powerStateKind names every hero state", () => {
+  const states = { Charging: 1, Discharging: 2, FullyCharged: 3, PendingCharge: 4 }
+  assert.equal(Model.powerStateKind(false, false, 0, 0, states, false, false), "noBattery")
+  assert.equal(Model.powerStateKind(true, true, 2, 0.9, states, false, false), "onBattery")
+  assert.equal(Model.powerStateKind(true, true, 2, 0.2, states, false, false), "low")
+  assert.equal(Model.powerStateKind(true, false, 1, 0.5, states, false, false), "charging")
+  assert.equal(Model.powerStateKind(true, false, 3, 1, states, false, true), "full")
+  assert.equal(Model.powerStateKind(true, false, 4, 0.8, states, true, false), "held")
+  assert.equal(Model.powerStateKind(true, false, 7, 0.5, states, false, false), "unknown")
+})
+
+test("powerStateWord and chargeLimitWord are the hero's leading words", () => {
+  assert.equal(Model.powerStateWord("onBattery", "", ""), "On battery")
+  assert.equal(Model.powerStateWord("low", "", ""), "Low battery")
+  assert.equal(Model.powerStateWord("charging", "", ""), "Charging")
+  assert.equal(Model.powerStateWord("full", "", ""), "Fully charged")
+  assert.equal(Model.powerStateWord("unknown", "", ""), "State unknown")
+  assert.equal(Model.powerStateWord("held", "80%", ""), "Held at 80%")
+  assert.equal(Model.powerStateWord("held", "On", ""), "Holding charge")
+  assert.equal(Model.powerStateWord("held", "", ""), "Holding charge")
+  assert.equal(Model.powerStateWord("noBattery", "", "performance"), "Performance")
+  assert.equal(Model.powerStateWord("noBattery", "", ""), "Plugged in")
+})
+
+test("powerStat is stat A for each hero state", () => {
+  assert.deepEqual(Model.powerStat("onBattery", "8 h 52 m", ""), { label: "Time left", value: "8 h 52 m" })
+  assert.deepEqual(Model.powerStat("low", "8 h 52 m", ""), { label: "Time left", value: "8 h 52 m" })
+  assert.deepEqual(Model.powerStat("charging", "16 min", ""), { label: "Time to full", value: "16 min" })
+  assert.deepEqual(Model.powerStat("full", "", ""), { label: "Charge", value: "Full" })
+  assert.deepEqual(Model.powerStat("held", "", "80%"), { label: "Charge limit", value: "80%" })
+  assert.deepEqual(Model.powerStat("unknown", "", ""), { label: "Charge", value: "unknown" })
+  // Pending: no reading yet leaves the value empty (the panel shows …).
+  assert.deepEqual(Model.powerStat("charging", undefined, ""), { label: "Time to full", value: "" })
+})
+
+test("Power draw says why there is no number", () => {
+  assert.equal(Model.drawStatText(12.4), "12.4 W")
+  assert.equal(Model.drawStatText(0), "not measurable")
+  assert.equal(Model.drawStatText(undefined), "not measurable")
+  assert.equal(Model.drawTooltipText("battery", -1), "Battery gauge (whole system)")
+  assert.equal(Model.drawTooltipText("gpu", 0), "GPU sensor (SoC only, on AC)")
+  assert.equal(Model.drawTooltipText("", 124), "Power draw probe exited 124 — retrying")
+  assert.equal(Model.drawTooltipText("", -1), Model.drawUnavailableNote())
+  assert.equal(Model.drawUnavailableNote(), "No sensor reports system power draw on this machine.")
+})
+
+test("Battery and Health stats drop what was not read", () => {
+  assert.equal(Model.batteryStatText("72Wh", "34"), "72 Wh · 34 cycles")
+  assert.equal(Model.batteryStatText("72 Wh", undefined), "72 Wh")
+  assert.equal(Model.batteryStatText("", "34"), "34 cycles")
+  assert.equal(Model.batteryStatText(undefined, null), "no reading")
+  assert.equal(Model.healthStatText("99%"), "99%")
+  assert.equal(Model.healthStatText(""), "no reading")
+})
+
+test("planFields lists the timers and adds keyboard light only with an LED", () => {
+  const three = Model.planFields(false)
+  assert.deepEqual(three.map((f) => f.label), ["Screensaver", "Auto-lock", "Sleep after lock"])
+  const four = Model.planFields(true)
+  assert.equal(four.length, 4)
+  assert.deepEqual([four[3].key, four[3].label, four[3].kind], ["kbdBacklight", "Keyboard light", "kbd"])
+})
+
+test("planNote says what a change does and when the other plan starts", () => {
+  assert.equal(Model.planNote("ac", true, false), "in use now — changes apply at once")
+  assert.equal(Model.planNote("ac", true, true), "auto-lock is Never — sleep after lock is not used")
+  assert.equal(Model.planNote("battery", false, false), "starts when you unplug")
+  assert.equal(Model.planNote("ac", false, false), "starts when you plug in")
+})
+
+test("hibernateTestLabel puts the outcome on the button", () => {
+  assert.equal(Model.hibernateTestLabel(false, -1), "Test hibernate")
+  assert.equal(Model.hibernateTestLabel(true, -1), "Hibernating…")
+  assert.equal(Model.hibernateTestLabel(false, 0), "Resumed OK")
+  assert.equal(Model.hibernateTestLabel(false, 1), "Failed — exit 1")
+})
+
+test("clamshellCaption depends only on the switch", () => {
+  assert.equal(Model.clamshellCaption(true), "The session stays on when the lid closes")
+  assert.equal(Model.clamshellCaption(false), "The mode below also applies while docked")
+})
+
+test("lid evidence reads not yet for a type with no sleeps", () => {
+  const summary = Model.drainSummary([{ start: 1, minutes: 120, type: "suspend", from: 96, to: 94 }])
+  assert.equal(Model.drainStatText(summary.suspend), "1.0%/h")
+  assert.equal(Model.drainStatText(summary.hibernate), "not yet")
+  assert.equal(Model.drainStatText(null), "not yet")
+  assert.equal(Model.lastSleepTooltip(summary.last), "2 h · 96% → 94%")
+  assert.equal(Model.lastSleepTooltip(null), "")
+})
+
+test("lidLoggingCommand is its own elevated run, never part of a mode apply", () => {
+  assert.equal(Model.lidLoggingCommand("./lidsleep.sh", true), "sudo ./lidsleep.sh logging on")
+  assert.equal(Model.lidLoggingCommand("./lidsleep.sh", false), "sudo ./lidsleep.sh logging off")
+  assert.ok(!Model.lidApplyCommand("./lidsleep.sh", "smart", 60).includes("logging"))
+})
+
+test("parseLidState reports the logging choice next to recording", () => {
+  const st = Model.parseLidState('{"mode":"system","recording":true,"logging":"legacy","history":[]}')
+  assert.equal(st.recording, true)
+  assert.equal(st.logging, "legacy")
+  assert.equal(Model.parseLidState('{"mode":"system","recording":true}').logging, "off")
+  assert.equal(Model.parseLidState('{"mode":"system","recording":true,"logging":"on"}').logging, "on")
+})
+
+test("Panel carries the 4.6 merge: history chart, one POWER PLAN with tabs, selected segments", () => {
+  // History: the stock 24-column chart, read through a Probe-wrapped cat.
+  assert.ok(panelSrc.includes('"LAST 24 HOURS"'))
+  assert.ok(panelSrc.includes("id: usageChart"))
+  assert.ok(panelSrc.includes("id: usageProc"))
+  assert.ok(panelSrc.includes('Probe.wrap(Probe.DEADLINE_MS.usage, ["cat", root.usagePath])'))
+  assert.ok(panelSrc.includes("Model.historyState("))
+  assert.ok(panelSrc.includes("Model.usageHourText("))
+  assert.ok(panelSrc.includes("No history yet — Omarchy's battery service records it hourly."))
+  assert.ok(panelSrc.includes("Battery history is unavailable right now — retrying…"))
+  assert.ok(panelSrc.includes("usageExit: root.usageExit"))
+  // One plan at a time: the tabs pick the source being edited.
+  assert.ok(panelSrc.includes('"POWER PLAN"'))
+  assert.ok(panelSrc.includes("id: tabs"))
+  assert.ok(panelSrc.includes("Model.planNote("))
+  assert.ok(panelSrc.includes("Model.planFields(root.kbdAvailable)"))
+  assert.ok(!panelSrc.includes("Model.sourceHeader("), "the stacked per-source blocks are gone")
+  // The hero leads with a state word; the phrase is its own Text.
+  assert.ok(panelSrc.includes("Model.heroStatusText("))
+  assert.ok(panelSrc.includes("Model.powerStateKind("))
+  assert.ok(panelSrc.includes("Model.powerStateWord("))
+  // The charge bar no longer pulses its fill.
+  assert.ok(!panelSrc.includes("SequentialAnimation on opacity"))
+  // Every chosen segment is a Button `selected` (bold label + selected fill).
+  assert.ok(panelSrc.includes("selected: root.settingsView.lidMode === modelData.value"))
+  assert.ok(panelSrc.includes("selected: root.settingsView[root.planProfileKey] === modelData.value"))
+  assert.ok(panelSrc.includes("selected: root.editSource === tab.src"))
+  assert.ok(!/\bactive: root\./.test(panelSrc), "no segment still uses Button `active`")
+  // Stats are adjacent pairs with real values; labels are a darker foreground.
+  assert.ok(panelSrc.includes("Model.powerStat("))
+  assert.ok(panelSrc.includes("Model.drawStatText("))
+  assert.ok(panelSrc.includes("Model.batteryStatText("))
+  assert.ok(panelSrc.includes("Model.healthStatText("))
+  assert.ok(panelSrc.includes("Qt.darker(root.foreground, 1.3)"))
+  // One opacity gray survives: the lid probe notice, pinned byte-identical.
+  assert.equal(panelSrc.split("opacity: 0.6").length - 1, 1)
+  assert.equal(panelSrc.split("opacity: 0.7").length - 1, 0)
+  // The hibernate test reports its outcome on the button.
+  assert.ok(panelSrc.includes("Model.hibernateTestLabel("))
+  assert.ok(panelSrc.includes("id: lidHibernateProc"))
+  // The protection slot: a switch when supported, one line when not.
+  assert.ok(panelSrc.includes("component SwitchRow"))
+  assert.ok(panelSrc.includes("id: protectionNote"))
+  assert.ok(panelSrc.includes("Battery protection: checking…"))
+  // The keyboard catcher yields to an open dropdown popup.
+  assert.ok(panelSrc.includes("blocked: root.anyPopupOpen"))
+})
+
+test("Panel: sleep logging is an explicit switch, never a mode side effect", () => {
+  assert.ok(panelSrc.includes("id: lidLoggingProc"))
+  assert.ok(panelSrc.includes("Model.lidLoggingCommand("))
+  assert.ok(panelSrc.includes("id: sleepLoggingRow"))
 })
